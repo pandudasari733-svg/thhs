@@ -1,0 +1,122 @@
+from flask import Flask, request, jsonify, render_template_string
+from werkzeug.utils import secure_filename
+import os
+import PyPDF2
+from transformers import pipeline
+
+app = Flask(__name__)
+UPLOAD_FOLDER = "uploads"
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+
+# Load Hugging Face Q&A model
+qa_pipeline = pipeline("question-answering", model="distilbert-base-cased-distilled-squad")
+
+# Store extracted text globally (simple hackathon version)
+pdf_text = ""
+
+# ---------- Frontend (served directly from Flask) ----------
+frontend_html = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>StudyMate - AI PDF Q&A</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin:0; padding:0; background:#f4f7fa; }
+    header { background:#4A90E2; color:white; padding:1rem; text-align:center; }
+    .container { max-width:800px; margin:2rem auto; background:white; padding:2rem; border-radius:12px;
+                 box-shadow:0 4px 12px rgba(0,0,0,0.1);}
+    input[type="file"], input[type="text"] { width:100%; padding:0.8rem; margin-top:0.5rem;
+                 border:1px solid #ddd; border-radius:8px; }
+    button { background:#4A90E2; color:white; padding:0.8rem 1.5rem; border:none; border-radius:8px;
+             cursor:pointer; margin-top:1rem; }
+    button:hover { background:#357ABD; }
+    .answer-box { background:#f1f1f1; padding:1rem; border-radius:8px; margin-top:1rem; min-height:50px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>StudyMate 📚</h1>
+    <p>AI-Powered PDF Q&A System</p>
+  </header>
+  <div class="container">
+    <div>
+      <h2>Upload PDF</h2>
+      <input type="file" id="pdfUpload" accept="application/pdf">
+      <button onclick="uploadPDF()">Upload</button>
+    </div>
+    <div>
+      <h2>Ask a Question</h2>
+      <input type="text" id="questionInput" placeholder="Type your question...">
+      <button onclick="askQuestion()">Get Answer</button>
+      <div class="answer-box" id="answerBox">Answer will appear here...</div>
+    </div>
+  </div>
+
+  <script>
+    async function uploadPDF() {
+      const fileInput = document.getElementById("pdfUpload");
+      if (!fileInput.files.length) { alert("Please select a PDF file first"); return; }
+      const formData = new FormData();
+      formData.append("file", fileInput.files[0]);
+      const response = await fetch("/upload", { method: "POST", body: formData });
+      const data = await response.json();
+      alert(data.message);
+    }
+
+    async function askQuestion() {
+      const question = document.getElementById("questionInput").value;
+      if (!question) { alert("Please enter a question"); return; }
+      document.getElementById("answerBox").innerText = "Thinking...";
+      const response = await fetch("/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question })
+      });
+      const data = await response.json();
+      document.getElementById("answerBox").innerText = data.answer;
+    }
+  </script>
+</body>
+</html>
+"""
+
+@app.route("/")
+def index():
+    return render_template_string(frontend_html)
+
+@app.route("/upload", methods=["POST"])
+def upload_file():
+    global pdf_text
+    if "file" not in request.files:
+        return jsonify({"message": "No file uploaded"}), 400
+
+    file = request.files["file"]
+    if file.filename == "":
+        return jsonify({"message": "No selected file"}), 400
+
+    filename = secure_filename(file.filename)
+    filepath = os.path.join(UPLOAD_FOLDER, filename)
+    file.save(filepath)
+
+    # Extract text from PDF
+    with open(filepath, "rb") as f:
+        reader = PyPDF2.PdfReader(f)
+        pdf_text = " ".join([page.extract_text() for page in reader.pages if page.extract_text()])
+
+    return jsonify({"message": "PDF uploaded and processed successfully!"})
+
+@app.route("/ask", methods=["POST"])
+def ask_question():
+    global pdf_text
+    data = request.get_json()
+    question = data.get("question")
+    if not question or not pdf_text:
+        return jsonify({"answer": "Please upload a PDF and ask a valid question."})
+    
+    result = qa_pipeline(question=question, context=pdf_text[:3000])  # truncate long PDFs
+    return jsonify({"answer": result['answer']})
+
+if __name__ == "__main__":
+    app.run(debug=True)
